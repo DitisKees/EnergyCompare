@@ -1,0 +1,13 @@
+**/bin/
+**/obj/
+**/node_modules/
+**/wwwroot/vendor/
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+TestResults/
+.vs/
+/package-lock.json
+/package.json

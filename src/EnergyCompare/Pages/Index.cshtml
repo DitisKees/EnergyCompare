@@ -1,0 +1,135 @@
+@page
+@{
+    Layout = null;
+}
+<!doctype html>
+<html lang="nl">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>EnergyCompare</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/vendor/bootstrap.min.css">
+    <link rel="stylesheet" href="/css/site.css">
+</head>
+<body>
+<header class="topbar">
+    <div class="shell header-inner">
+        <a class="brand" href="#compare" aria-label="EnergyCompare dashboard"><span class="brand-icon" aria-hidden="true">ϟ</span> Energy<span>Compare</span></a>
+        <nav class="tabs" aria-label="Hoofdnavigatie">
+            <button type="button" data-tab="compare" class="selected">Vergelijken</button>
+            <button type="button" data-tab="contracts">Contracten</button>
+            <button type="button" data-tab="data">Gegevens</button>
+            <button type="button" data-tab="settings">Instellingen</button>
+        </nav>
+        <span class="local-status"><span aria-hidden="true"></span> Lokaal</span>
+    </div>
+</header>
+<main class="shell">
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <section id="compare" class="view">
+        <div class="page-title"><div><h1>Energiecontracten vergelijken</h1><p>Doorrekenen op basis van je eigen afname, teruglevering en gasverbruik.</p></div><button class="btn btn-primary" type="button" id="new-contract-top">+ Contract toevoegen</button></div>
+        <div class="panel controls">
+            <div class="control-grid">
+                <div><label class="form-label">Historische perioden</label><div id="period-options" class="period-options"></div></div>
+                <div><label class="form-label" for="tax-year">Contract- en belastingjaar</label><select class="form-select" id="tax-year"></select><p class="hint">Dezelfde regels voor alle geselecteerde profielen.</p></div>
+                <div><label class="form-label">Welkomstbonus</label><label class="switch-label"><input type="checkbox" class="form-check-input" id="include-bonus" checked> Meerekenen</label></div>
+            </div>
+            <details class="scenarios">
+                <summary>Scenarioanalyse marktprijzen</summary>
+                <div class="scenario-grid">
+                    <div><label for="scenario-electricity">Stroommarktprijs <strong id="scenario-electricity-value">0%</strong></label><input id="scenario-electricity" class="form-range" type="range" min="-50" max="100" step="5" value="0"></div>
+                    <div><label for="scenario-gas">Gasmarktprijs <strong id="scenario-gas-value">0%</strong></label><input id="scenario-gas" class="form-range" type="range" min="-50" max="100" step="5" value="0"></div>
+                    <button class="btn btn-outline-secondary" type="button" id="reset-scenario">Herstellen</button>
+                </div>
+                <p class="hint">Alleen kale marktprijzen veranderen. Dit is een scenario, geen prijsvoorspelling.</p>
+            </details>
+            <div class="actions"><button id="calculate" class="btn btn-primary" type="button">Bereken vergelijking</button><button id="export-results" class="btn btn-outline-secondary" type="button" disabled>CSV exporteren</button><span id="compare-status" class="hint" aria-live="polite"></span></div>
+        </div>
+        <div id="results"></div>
+    </section>
+    <section id="contracts" class="view" hidden>
+        <div class="page-title"><div><h1>Contracten</h1><p>Voer de tarieven uit je offertes in. Dezelfde netbeheerkosten gelden voor alle contracten.</p></div><button class="btn btn-primary" id="new-contract" type="button">+ Contract toevoegen</button></div>
+        <div id="contract-list"></div>
+        <div class="panel" id="combine-panel" hidden>
+            <h2>Stroom en gas combineren</h2><p class="hint">Maak een extra scenario met elektriciteit van het ene contract en gas van het andere.</p>
+            <form id="combine-form" class="control-grid">
+                <div><label class="form-label" for="combine-elec">Stroomcontract</label><select class="form-select" id="combine-elec" required></select></div>
+                <div><label class="form-label" for="combine-gas">Gascontract</label><select class="form-select" id="combine-gas" required></select></div>
+                <div><label class="form-label" for="combine-name">Naam combinatie</label><input class="form-control" id="combine-name" required maxlength="120"></div>
+                <button class="btn btn-outline-primary" type="submit">Combineren</button>
+            </form>
+        </div>
+        <div id="contract-editor" class="panel" hidden></div>
+    </section>
+    <section id="data" class="view" hidden>
+        <div class="page-title"><div><h1>Gegevens</h1><p>Haal werkelijke meetgegevens en historische kale marktprijzen op.</p></div></div>
+        <div class="panel">
+            <h2>Importeren en synchroniseren</h2>
+            <form id="import-form">
+                <div class="control-grid">
+                    <div><label class="form-label" for="import-from">Vanaf</label><input class="form-control" id="import-from" type="date" required></div>
+                    <div><label class="form-label" for="import-to">Tot (exclusief)</label><input class="form-control" id="import-to" type="date" required></div>
+                    <div><label class="form-label">Snelle keuze</label><select class="form-select" id="import-period"><option value="rolling">Laatste 12 maanden</option><option value="all">Maximaal 3 jaar</option></select></div>
+                </div>
+                <p class="hint">Vandaag wordt niet geïmporteerd. Uurdata blijven lokaal bewaard; beschikbare minuutdata worden gebruikt voor kwartierberekeningen.</p>
+                <div class="actions"><button type="submit" class="btn btn-primary" data-import="Both">Alles importeren</button><button type="submit" class="btn btn-outline-primary" data-import="P1">Alleen P1-monitor</button><button type="submit" class="btn btn-outline-primary" data-import="Prices">Alleen prijzen</button><a id="export-consumption" class="btn btn-outline-secondary" href="/api/consumption.csv">Verbruik als CSV</a></div>
+            </form>
+            <p class="hint" id="data-availability"></p>
+        </div>
+        <div class="panel">
+            <div class="section-title"><h2>Importstatus</h2><button class="btn btn-sm btn-outline-secondary" id="refresh-imports" type="button">Vernieuwen</button></div>
+            <div id="import-history" aria-live="polite"></div>
+        </div>
+        <div class="panel">
+            <h2>Marktprijzen uit CSV</h2>
+            <p class="hint">Alternatief of aanvulling op EnergyZero/ENTSO-E. CSV-prijzen vervangen API-prijzen voor hetzelfde interval.</p>
+            <pre>kind;start;end;price
+Electricity;2026-01-01T00:00:00+01:00;2026-01-01T00:15:00+01:00;0.085
+Gas;2026-01-01T06:00:00+01:00;2026-01-02T06:00:00+01:00;0.34</pre>
+            <p class="hint">Gebruik kale prijzen exclusief btw, energiebelasting en leveranciersopslag, in €/kWh of €/m³. UTC of ISO-tijdstempel met offset is verplicht.</p>
+            <form id="csv-form" class="actions"><input class="form-control" name="file" type="file" accept=".csv,text/csv" required><button class="btn btn-outline-primary" type="submit">CSV importeren</button></form>
+        </div>
+    </section>
+    <section id="settings" class="view" hidden>
+        <div class="page-title"><div><h1>Instellingen</h1><p>Configureer eenmalig de databronnen, netbeheerkosten en jaarlijkse belastingregels.</p></div></div>
+        <div class="panel">
+            <h2>Databronnen</h2>
+            <form id="settings-form">
+                <div class="form-grid">
+                    <div><label class="form-label" for="p1-url">P1-monitor URL</label><input id="p1-url" class="form-control" type="url" placeholder="http://192.168.1.100" autocomplete="off"><p class="hint">De backend moet dit adres op je lokale netwerk kunnen bereiken.</p></div>
+                    <div><label class="form-label" for="market-source">Prijsbron elektriciteit</label><select id="market-source" class="form-select"><option>EnergyZero</option><option>ENTSO-E</option></select><p class="hint">Gasprijzen worden altijd via EnergyZero opgehaald, of via CSV geïmporteerd.</p></div>
+                    <div id="token-field" hidden><label class="form-label" for="entsoe-token">ENTSO-E API-token</label><input class="form-control" id="entsoe-token" type="password" autocomplete="new-password"><p class="hint" id="token-hint">Laat leeg om een eerder opgeslagen token te behouden.</p><label><input id="clear-token" class="form-check-input" type="checkbox"> Token wissen</label></div>
+                    <div><label class="form-label">Synchronisatie</label><label class="switch-label"><input class="form-check-input" id="auto-sync" type="checkbox"> Dagelijks recente 8 dagen synchroniseren</label></div>
+                </div>
+                <details><summary>Geavanceerde P1-monitor-instellingen</summary><label class="switch-label"><input class="form-check-input" id="timestamp-end" type="checkbox"> P1-tijdstempel is einde i.p.v. begin van interval</label><p class="hint">Pas alleen aan als de tijdstempelconventie van je installatie afwijkt. Bestaande meetcache moet eerst worden gewist.</p><button id="clear-consumption" type="button" class="btn btn-sm btn-outline-danger">Meetcache wissen</button></details>
+                <button class="btn btn-primary mt-3" type="submit">Instellingen opslaan</button>
+            </form>
+        </div>
+        <div class="panel">
+            <h2>Netbeheerkosten</h2><p class="hint">Eenmalig per contract-/belastingjaar, inclusief btw. Alle contracten gebruiken dezelfde bedragen.</p>
+            <form id="grid-form" class="form-grid">
+                <div><label class="form-label" for="grid-year">Jaar</label><select class="form-select" id="grid-year"></select></div>
+                <div><label class="form-label" for="grid-elec">Elektriciteit · €/jaar</label><input class="form-control" type="number" step="any" min="0" required id="grid-elec"></div>
+                <div><label class="form-label" for="grid-gas">Gas · €/jaar</label><input class="form-control" type="number" step="any" min="0" required id="grid-gas"></div>
+                <div class="actions"><button class="btn btn-primary" type="submit">Netbeheerkosten opslaan</button></div>
+            </form>
+        </div>
+        <div class="panel">
+            <h2>Energiebelasting</h2><p class="hint">Bedragen exclusief btw. De standaardtarieven voor 2026 en 2027 zijn vooraf ingevuld en kunnen worden gewijzigd.</p>
+            <form id="tax-form">
+                <div class="actions"><label for="edit-tax-year">Belastingjaar</label><select class="form-select compact" id="edit-tax-year"></select><button id="add-tax-year" class="btn btn-outline-secondary" type="button">Jaar toevoegen</button></div>
+                <p id="tax-source" class="hint"></p>
+                <div id="tax-fields" class="form-grid"></div>
+                <label class="switch-label mt-2"><input class="form-check-input" id="tax-netting" type="checkbox"> Jaarlijks wettelijk salderen (t/m 2026)</label>
+                <button class="btn btn-primary mt-3" type="submit">Belastingtarieven opslaan</button>
+            </form>
+        </div>
+    </section>
+</main>
+<footer class="shell footer">EnergyCompare · Historische simulatie, geen voorspelling van toekomstige energieprijzen.</footer>
+<script src="/vendor/chart.umd.js" defer></script>
+<script src="/js/app.js" defer></script>
+</body>
+</html>
