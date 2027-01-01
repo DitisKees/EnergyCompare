@@ -187,7 +187,10 @@ public static class Api
             foreach (var period in request.Periods.Distinct())
             {
                 period.Validate(366);
-                var rows = await db.Consumption.AsNoTracking().Where(r => r.Start >= period.Start && r.Start < period.End).ToListAsync(ct);
+                // Include the immediately preceding cached hourly meter reading as
+                // a possible anchor, without including its consumption in the period.
+                var rows = await db.Consumption.AsNoTracking().Where(r => r.Start < period.End &&
+                    (r.Start >= period.Start || (r.Minutes == 60 && r.Start == period.Start - 3600))).ToListAsync(ct);
                 var market = await db.Prices.AsNoTracking().Where(p => p.Start < period.End && p.End > period.Start).ToListAsync(ct);
                 var profile = Profile.Create(period, rows);
                 var book = new PriceBook(market);

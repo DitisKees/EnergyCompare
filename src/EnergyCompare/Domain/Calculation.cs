@@ -9,7 +9,10 @@ public sealed class DataQuality
     public int MissingHours => ExpectedHours - MeasuredHours;
     public int RecoveredMinuteHours { get; set; }
     public int InterpolatedHours { get; set; }
+    public int RegisterDerivedHours { get; set; }
+    public int RegisterAdjustedHours { get; set; }
     public int DailyDerivedHours { get; set; }
+    public int MonthlyDerivedHours { get; set; }
     public int AvailableHours => MeasuredHours + RecoveredMinuteHours + InterpolatedHours;
     public int UnresolvedHours => ExpectedHours - AvailableHours;
     public int HoursWithMinuteData { get; set; }
@@ -45,6 +48,7 @@ public sealed class Profile
         var mins = rows.Where(r => r.Minutes == 1).GroupBy(r => r.Start / 3600 * 3600)
             .ToDictionary(g => g.Key, g => g.OrderBy(r => r.Start).ToArray());
         var hours = new Dictionary<long, UsageHour>();
+        var completeMinutes = new Dictionary<long, ConsumptionInterval[]>();
         var daily = rows.Where(r => r.Minutes == 1440).ToDictionary(r => DutchTime.Date(r.Start));
         var monthly = rows.Where(r => r.Minutes == 43200).ToDictionary(r => DutchTime.Month(r.Start));
         for (long t = period.Start; t < period.End; t += 3600)
@@ -52,6 +56,7 @@ public sealed class Profile
             var fullMinutes = mins.TryGetValue(t, out var m) && m.Length == 60 &&
                 m.Select((r, i) => r.Start == t + i * 60L && r.ImportKwh >= 0 && r.ExportKwh >= 0 && r.GasM3 >= 0).All(x => x)
                 ? m : null;
+            if (fullMinutes is not null) completeMinutes.Add(t, fullMinutes);
             if (!hoursByStart.TryGetValue(t, out var h))
             {
                 if (quality.MissingHourExamples.Count < 8) quality.MissingHourExamples.Add(DutchTime.Local(t).ToString("yyyy-MM-dd HH:mm zzz"));
@@ -78,7 +83,7 @@ public sealed class Profile
         }
 
         // Estimates are only used in this calculation; never written to SQLite.
-        UsageProfileRepair.FillSmallGaps(period, hours, daily, quality);
+        UsageProfileRepair.FillSmallGaps(period, hours, hoursByStart, completeMinutes, daily, monthly, quality);
 
         var sorted = hours.Values.OrderBy(h => h.Start).ToList();
         var sum = UsageAmounts.Sum(sorted.Select(UsageAmounts.From));
@@ -126,9 +131,12 @@ public sealed class Profile
         if (quality.RecoveredMinuteHours > 0) quality.Issues.Add($"{quality.RecoveredMinuteHours} ontbrekende uurmetingen hersteld uit volledige minuutmetingen.");
         if (quality.InterpolatedHours > 0)
         {
-            quality.Issues.Add($"{quality.InterpolatedHours} ontbrekende uurmetingen geschat, waarvan {quality.DailyDerivedHours} (gedeeltelijk) met behulp van dagtotalen.");
-            quality.Issues.Add($"Geschatte hoeveelheden: {Describe(quality.EstimatedUsage)}. De oorspronkelijke meetdata zijn ongewijzigd.");
+            quality.Issues.Add($"{quality.InterpolatedHours} ontbrekende uurmetingen aangevuld, waarvan {quality.RegisterDerivedHours} met meterstanden, {quality.DailyDerivedHours} met dagtotalen en {quality.MonthlyDerivedHours} met maandtotalen (bronnen kunnen overlappen). De overige hoeveelheden zijn geïnterpoleerd.");
         }
+        if (quality.RegisterAdjustedHours > 0)
+            quality.Issues.Add($"{quality.RegisterAdjustedHours} uurrecords na een meetgat gecorrigeerd op basis van meterstanden om dubbeltelling of een onjuiste uurverdeling te voorkomen.");
+        if (quality.InterpolatedHours > 0 || quality.RegisterAdjustedHours > 0)
+            quality.Issues.Add($"Hoeveelheden in gereconstrueerde uren (tijdverdeling mogelijk geschat): {Describe(quality.EstimatedUsage)}. De oorspronkelijke meetdata zijn ongewijzigd.");
         if (quality.UnresolvedHours > 0) quality.Issues.Add($"{quality.UnresolvedHours} uurmetingen ontbreken nog; grotere of onvoldoende onderbouwde gaten blokkeren de berekening.");
         if (quality.MissingDailyChecks > 0) quality.Issues.Add($"Voor {quality.MissingDailyChecks} dagen is geen onafhankelijk dagtotaal beschikbaar.");
         if (quality.MismatchedDays > 0) quality.Issues.Add($"{quality.MismatchedDays} dagtotalen wijken af (som absolute verschillen: {Describe(quality.DailyDeviation)}).");
@@ -136,7 +144,7 @@ public sealed class Profile
         if (quality.MismatchedDays > 0 || quality.MismatchedMonths > 0)
             quality.Issues.Add(quality.SignificantMismatch
                 ? "De afwijkingen overschrijden de tolerantie: 1% van het periodetotaal per energiestroom (minimaal 0,1 kWh of m³). Controleer de import."
-                : "De afwijkingen blijven binnen de tolerantie (1% van het periodetotaal per energiestroom, minimaal 0,1 kWh of m³). De vergelijking blijft beschikbaar; gemeten uurwaarden worden niet aangepast.");
+                : "De afwijkingen blijven binnen de tolerantie (1% van het periodetotaal per energiestroom, minimaal 0,1 kWh of m³). De vergelijking blijft beschikbaar; dag- en maandafwijkingen leiden niet tot herschaling.");
         if (quality.MissingHourExamples.Count > 0) quality.Issues.Add("Voorbeelden oorspronkelijk ontbrekende uren: " + string.Join(", ", quality.MissingHourExamples));
         if (quality.MismatchExamples.Count > 0) quality.Issues.Add("Voorbeelden afwijkende totalen: " + string.Join(", ", quality.MismatchExamples));
         return new Profile { Period = period, Hours = sorted, Quality = quality };
@@ -233,9 +241,11 @@ public sealed class Calculator
         if (q.SignificantMismatch)
             result.Errors.Add("Uurdata wijken te veel af van dag-/maandtotalen. Controleer de import.");
         else if (q.MismatchedDays > 0 || q.MismatchedMonths > 0)
-            result.Warnings.Add("Kleine afwijkingen tussen uurdata en dag-/maandtotalen; de uurwaarden zijn behouden.");
+            result.Warnings.Add("Kleine afwijkingen tussen uurdata en dag-/maandtotalen; geen herschaling op basis van deze afwijkingen.");
         if (q.InterpolatedHours > 0)
-            result.Warnings.Add($"{q.InterpolatedHours} uurmetingen geschat uit dagtotalen of aangrenzende uren. Zie gegevenskwaliteit.");
+            result.Warnings.Add($"{q.InterpolatedHours} uurmetingen geschat of gereconstrueerd uit meterstanden, dag-/maandtotalen of aangrenzende uren. Zie gegevenskwaliteit.");
+        if (q.RegisterAdjustedHours > 0)
+            result.Warnings.Add($"{q.RegisterAdjustedHours} uurrecords na een meetgat gecorrigeerd; de verdeling over uren kan geschat zijn.");
         if (q.MissingDailyChecks > 0) result.Warnings.Add("Niet alle dagtotalen konden worden gecontroleerd.");
         if (grid is null) result.Errors.Add("Vul eerst de centrale netbeheerkosten voor dit belastingjaar in.");
         if (quoteTax is null && ((c.ElectricityMode == TariffMode.Fixed && c.ElectricityBasis != RateBasis.ExcludingVatAndTax) ||

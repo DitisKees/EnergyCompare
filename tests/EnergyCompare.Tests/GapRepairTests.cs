@@ -22,6 +22,223 @@ public sealed class GapRepairTests
         return new Calculator().Calculate(c, profile, new PriceBook(prices ?? []), tax, tax, new GridFee { Year = 2027 }, 0, 0, true);
     }
 
+    private static void Registers(ConsumptionInterval h, decimal high, decimal low, decimal exportHigh, decimal exportLow, decimal gas)
+    {
+        h.HighRegister = high; h.LowRegister = low;
+        h.ExportHighRegister = exportHigh; h.ExportLowRegister = exportLow; h.GasRegister = gas;
+    }
+
+    private static void MinuteRows(List<ConsumptionInterval> rows, long start, decimal take, decimal feed, decimal gas)
+    {
+        for (int i = 0; i < 60; i++) rows.Add(new ConsumptionInterval
+        {
+            Start = start + i * 60L, Minutes = 1, ImportKwh = take,
+            ExportKwh = feed, GasM3 = gas, LowImportKwh = take
+        });
+    }
+
+    [Fact]
+    public void RegisterResidualOverridesDayAndInterpolatedValuesWithoutChangingNormalNextHour()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 102, 204, 31, 41, 501.1m);
+        rows[6].LowImportKwh = .5m;
+        rows.RemoveAt(5);
+        rows.Add(Total(Day.Start, 1440, 25m, 12m, 4.8m));
+        var profile = Profile.Create(Day, rows);
+        var gap = profile.Hours.Single(h => h.Start == target);
+        Assert.Equal(5m, gap.ImportKwh);
+        Assert.Equal(1.5m, gap.ExportKwh);
+        Assert.Equal(.9m, gap.GasM3);
+        Assert.Equal(3.5m, gap.LowImportKwh);
+        Assert.Equal(1m, profile.Hours.Single(h => h.Start == target + 3600).ImportKwh);
+        Assert.Equal(1, profile.Quality.RegisterDerivedHours);
+        Assert.Equal(0, profile.Quality.DailyDerivedHours);
+        Assert.Equal(0, profile.Quality.RegisterAdjustedHours);
+        Assert.Equal(28m, profile.Quality.ImportKwh);
+    }
+
+    [Fact]
+    public void CatchUpDeltaIsRedistributedNotAddedAndBothTariffRegistersReconcile()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 103, 201, 31, 41, 500.8m);
+        rows[6].ImportKwh = 4;
+        rows[6].ExportKwh = 2;
+        rows[6].GasM3 = .8m;
+        rows.RemoveAt(5);
+        var profile = Profile.Create(Day, rows);
+        var gap = profile.Hours.Single(h => h.Start == target);
+        var next = profile.Hours.Single(h => h.Start == target + 3600);
+        Assert.Equal(2m, gap.ImportKwh);
+        Assert.Equal(2m, next.ImportKwh);
+        Assert.Equal(2m, gap.ExportKwh + next.ExportKwh);
+        Assert.Equal(.8m, gap.GasM3 + next.GasM3);
+        Assert.Equal(1m, gap.LowImportKwh + next.LowImportKwh);
+        Assert.True(next.IsEstimated);
+        Assert.Equal(1, profile.Quality.RegisterAdjustedHours);
+        Assert.Equal(26m, profile.Quality.ImportKwh);
+        Assert.Equal(4m, rows.Single(r => r.Start == target + 3600).ImportKwh);
+        Assert.True(Calculate(profile).Valid);
+        var prices = profile.Hours.Select(h => new MarketPrice { Kind = EnergyKind.Electricity, Start = h.Start,
+            End = h.Start + 3600, Price = h.Start == target ? .1m : .2m });
+        var result = Calculate(profile, true, prices);
+        Assert.True(result.Valid);
+        Assert.Equal((24m * .2m + 2m * .1m) * (1 + DefaultTaxes.All().Single(t => t.Year == 2027).Vat), result.Cost!.Electricity);
+    }
+
+    [Fact]
+    public void FullMinuteRecordsPreventCatchUpFromDoubleCountingAndRetainExactDistribution()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[7], 103, 203, 30.8m, 41, 500.9m);
+        rows[7].ImportKwh = 6;
+        rows[7].ExportKwh = 1.8m;
+        rows[7].GasM3 = .9m;
+        rows.RemoveRange(5, 2);
+        MinuteRows(rows, target, .03m, .01m, .005m);
+        var profile = Profile.Create(Day, rows);
+        var recovered = profile.Hours.Single(h => h.Start == target);
+        var gap = profile.Hours.Single(h => h.Start == target + 3600);
+        var next = profile.Hours.Single(h => h.Start == target + 7200);
+        Assert.Equal(1.8m, recovered.ImportKwh);
+        Assert.NotNull(recovered.Minutes);
+        Assert.Equal(2.1m, gap.ImportKwh);
+        Assert.Equal(2.1m, next.ImportKwh);
+        Assert.Equal(6m, recovered.ImportKwh + gap.ImportKwh + next.ImportKwh);
+        Assert.Equal(1.8m, recovered.ExportKwh + gap.ExportKwh + next.ExportKwh);
+        Assert.Equal(.9m, recovered.GasM3 + gap.GasM3 + next.GasM3);
+        Assert.Equal(3m, recovered.LowImportKwh + gap.LowImportKwh + next.LowImportKwh);
+        Assert.Equal(1, profile.Quality.RecoveredMinuteHours);
+        Assert.Equal(1, profile.Quality.RegisterAdjustedHours);
+    }
+
+    [Fact]
+    public void CompleteMinutesOfNextHourOutrankAccumulatedHourlyDelta()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 102, 202, 31, 41, 500.8m);
+        rows[6].ImportKwh = 4;
+        rows[6].ExportKwh = 2;
+        rows[6].GasM3 = .8m;
+        rows.RemoveAt(5);
+        MinuteRows(rows, target + 3600, .02m, .01m, .005m);
+        var profile = Profile.Create(Day, rows);
+        var gap = profile.Hours.Single(h => h.Start == target);
+        var next = profile.Hours.Single(h => h.Start == target + 3600);
+        Assert.Equal(2.8m, gap.ImportKwh);
+        Assert.Equal(1.2m, next.ImportKwh);
+        Assert.Equal(1.4m, gap.ExportKwh);
+        Assert.Equal(.5m, gap.GasM3);
+        Assert.Equal(.8m, gap.LowImportKwh);
+        Assert.Equal(60, next.Minutes!.Length);
+        Assert.Equal(1, profile.Quality.HoursWithMinuteData);
+        Assert.Equal(1, profile.Quality.RegisterAdjustedHours);
+    }
+
+    [Fact]
+    public void FullyMinuteRecoveredGapStillReconcilesCatchUpRecord()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 102, 202, 31, 41, 500.8m);
+        rows[6].ImportKwh = 4;
+        rows[6].ExportKwh = 2;
+        rows[6].GasM3 = .8m;
+        rows.RemoveAt(5);
+        MinuteRows(rows, target, .02m, .01m, .005m);
+        var profile = Profile.Create(Day, rows);
+        Assert.Equal(1, profile.Quality.RecoveredMinuteHours);
+        Assert.Equal(0, profile.Quality.InterpolatedHours);
+        Assert.Equal(1, profile.Quality.RegisterAdjustedHours);
+        Assert.Equal(2.8m, profile.Hours.Single(h => h.Start == target + 3600).ImportKwh);
+        Assert.Equal(26m, profile.Quality.ImportKwh);
+    }
+
+    [Fact]
+    public void ResetOfIndividualRegisterCannotBeHiddenByRiseOfOtherAndStreamsFallBackIndependently()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 99, 210, 31, 41, 501.1m);
+        rows[6].ExportLowRegister = null;
+        rows.RemoveAt(5);
+        rows.Add(Total(Day.Start, 1440, 26m, 13m, 4.8m));
+        var profile = Profile.Create(Day, rows);
+        var gap = profile.Hours.Single(h => h.Start == target);
+        Assert.Equal(3m, gap.ImportKwh); // day residual, not combined reset delta
+        Assert.Equal(1.5m, gap.ExportKwh); // missing export register -> day residual
+        Assert.Equal(.9m, gap.GasM3); // valid gas register takes priority
+        Assert.Null(gap.LowImportKwh);
+        Assert.Equal(1, profile.Quality.RegisterDerivedHours);
+        Assert.Equal(1, profile.Quality.DailyDerivedHours);
+    }
+
+    [Fact]
+    public void ImplausibleRegisterJumpFallsBackToDayTotal()
+    {
+        var rows = Hours(Day);
+        var target = rows[5].Start;
+        Registers(rows[4], 100, 200, 30, 40, 500);
+        Registers(rows[6], 10000, 200, 30, 40000, 100000);
+        rows.RemoveAt(5);
+        rows.Add(Total(Day.Start, 1440, 24m, 12m, 4.8m));
+        var profile = Profile.Create(Day, rows);
+        var gap = profile.Hours.Single(h => h.Start == target);
+        Assert.Equal(1m, gap.ImportKwh);
+        Assert.Equal(.5m, gap.ExportKwh);
+        Assert.Equal(.2m, gap.GasM3);
+        Assert.Equal(0, profile.Quality.RegisterDerivedHours);
+        Assert.Equal(1, profile.Quality.DailyDerivedHours);
+    }
+
+    [Fact]
+    public void MonthResidualUsesDayRepairsBeforeAllocatingRemainingMissingHours()
+    {
+        var period = new Period(new DateOnly(2026, 11, 1), new DateOnly(2026, 12, 1));
+        var rows = Hours(period);
+        var first = rows[5].Start;
+        var second = rows[30].Start;
+        rows.RemoveAll(r => r.Start == first || r.Start == second);
+        rows.Add(Total(period.Start, 1440, 25m, 12m, 4.8m));
+        rows.Add(Total(period.Start, 43200, 725m, 360m, 144m));
+        var p = Profile.Create(period, rows);
+        Assert.Equal(2m, p.Hours.Single(h => h.Start == first).ImportKwh);
+        Assert.Equal(5m, p.Hours.Single(h => h.Start == second).ImportKwh);
+        Assert.Equal(1, p.Quality.DailyDerivedHours);
+        Assert.Equal(1, p.Quality.MonthlyDerivedHours);
+        Assert.Equal(725m, p.Quality.ImportKwh);
+        Assert.Equal(0, p.Quality.MismatchedMonths);
+        Assert.True(Calculate(p).Valid);
+    }
+
+    [Fact]
+    public void CachedPrecedingAnchorAtPeriodBoundaryIsNotCountedAsConsumption()
+    {
+        var rows = Hours(Day);
+        var before = Hour(Day.Start - 3600, 12);
+        Registers(before, 100, 200, 30, 40, 500);
+        Registers(rows[1], 102, 202, 31, 41, 500.8m);
+        rows.RemoveAt(0);
+        rows.Add(before);
+        var p = Profile.Create(Day, rows);
+        Assert.Equal(24, p.Hours.Count);
+        Assert.Equal(3m, p.Hours[0].ImportKwh);
+        Assert.Equal(26m, p.Quality.ImportKwh);
+        Assert.Equal(1, p.Quality.RegisterDerivedHours);
+        Assert.DoesNotContain(p.Hours, h => h.Start < Day.Start);
+    }
+
     [Fact]
     public void InternalGapInterpolatesEachEnergyStreamIndependently()
     {
