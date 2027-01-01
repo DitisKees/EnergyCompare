@@ -1,0 +1,19 @@
+services:
+  energycompare:
+    image: ghcr.io/ditiskees/energycompare:latest
+    container_name: energycompare
+    restart: unless-stopped
+    ports:
+      - "8086:8080"
+    environment:
+      TZ: Europe/Amsterdam
+      P1Monitor__BaseUrl: "http://192.168.1.100"
+      ConnectionStrings__Default: "Data Source=/data/energycompare.db"
+    volumes:
+      - energycompare-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+volumes:
+  energycompare-data:

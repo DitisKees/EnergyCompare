@@ -1,0 +1,38 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - run: dotnet test tests/EnergyCompare.Tests/EnergyCompare.Tests.csproj -c Release --logger 'console;verbosity=normal'
+      - run: node --check src/EnergyCompare/wwwroot/js/app.js
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t energycompare:test .
+      - name: Run and exercise the real container
+        run: |
+          docker run -d --name energycompare-test -p 127.0.0.1:8086:8080 energycompare:test
+          trap 'docker logs energycompare-test; docker rm -f energycompare-test' EXIT
+          for i in {1..30}; do curl -fsS http://localhost:8086/health && break; sleep 2; done
+          curl -fsS http://localhost:8086/health
+          curl -fsS http://localhost:8086/ -o /tmp/ec-index.html
+          grep -q EnergyCompare /tmp/ec-index.html
+          curl -fsS http://localhost:8086/vendor/chart.umd.js -o /tmp/chart.js
+          curl -fsS http://localhost:8086/vendor/bootstrap.min.css -o /tmp/bootstrap.css
+          curl -fsS http://localhost:8086/api/meta | grep -q taxYears
+          curl -fsS http://localhost:8086/api/taxes | grep -q 2027
+          curl -fsS -X PUT http://localhost:8086/api/grid/2027 -H 'X-EnergyCompare: 1' -H 'Content-Type: application/json' -d '{"electricityAnnual":400,"gasAnnual":200}'
+          curl -fsS -X POST http://localhost:8086/api/contracts -H 'X-EnergyCompare: 1' -H 'Content-Type: application/json' -d '{"name":"Test","electricityMode":"Fixed","gasMode":"Fixed","electricityRate":0.25,"gasRate":1.2}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE http://localhost:8086/api/contracts/1)" = 403
+          curl -fsS http://localhost:8086/api/contracts | grep -q Test
