@@ -65,7 +65,7 @@ public sealed class P1MonitorClient(HttpClient http)
                 GasRegister = Optional(fields, "CONSUMPTION_GAS_M3")
             };
             // Negative deltas can indicate meter replacement/reset. Never turn
-            // those into zero: omit invalid intervals so the calculation blocks.
+            // those into zero: omit invalid intervals; the profile may recover small gaps.
             if (r.ImportKwh < 0 || r.ExportKwh < 0 || r.GasM3 < 0) continue;
             if (rows.TryGetValue(r.Start, out var old) && (old.ImportKwh != r.ImportKwh ||
                 old.ExportKwh != r.ExportKwh || old.GasM3 != r.GasM3))

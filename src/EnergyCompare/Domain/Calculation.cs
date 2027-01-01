@@ -5,11 +5,21 @@ public sealed class DataQuality
 {
     public int ExpectedHours { get; set; }
     public int MeasuredHours { get; set; }
+    // Preserve the actual number of missing hourly records, even after repair.
     public int MissingHours => ExpectedHours - MeasuredHours;
+    public int RecoveredMinuteHours { get; set; }
+    public int InterpolatedHours { get; set; }
+    public int DailyDerivedHours { get; set; }
+    public int AvailableHours => MeasuredHours + RecoveredMinuteHours + InterpolatedHours;
+    public int UnresolvedHours => ExpectedHours - AvailableHours;
     public int HoursWithMinuteData { get; set; }
     public int MissingDailyChecks { get; set; }
     public int MismatchedDays { get; set; }
     public int MismatchedMonths { get; set; }
+    public UsageAmounts DailyDeviation { get; set; }
+    public UsageAmounts MonthlyDeviation { get; set; }
+    public bool SignificantMismatch { get; set; }
+    public UsageAmounts EstimatedUsage { get; set; }
     public List<string> MissingHourExamples { get; } = [];
     public List<string> MismatchExamples { get; } = [];
     public decimal ImportKwh { get; set; }
@@ -20,7 +30,7 @@ public sealed class DataQuality
 }
 
 public sealed record UsageHour(long Start, decimal ImportKwh, decimal ExportKwh, decimal GasM3,
-    decimal? LowImportKwh, ConsumptionInterval[]? Minutes);
+    decimal? LowImportKwh, ConsumptionInterval[]? Minutes, bool IsEstimated = false);
 
 public sealed class Profile
 {
@@ -34,75 +44,117 @@ public sealed class Profile
         var hoursByStart = rows.Where(r => r.Minutes == 60).ToDictionary(r => r.Start);
         var mins = rows.Where(r => r.Minutes == 1).GroupBy(r => r.Start / 3600 * 3600)
             .ToDictionary(g => g.Key, g => g.OrderBy(r => r.Start).ToArray());
-        var hours = new List<UsageHour>();
+        var hours = new Dictionary<long, UsageHour>();
+        var daily = rows.Where(r => r.Minutes == 1440).ToDictionary(r => DutchTime.Date(r.Start));
+        var monthly = rows.Where(r => r.Minutes == 43200).ToDictionary(r => DutchTime.Month(r.Start));
         for (long t = period.Start; t < period.End; t += 3600)
         {
+            var fullMinutes = mins.TryGetValue(t, out var m) && m.Length == 60 &&
+                m.Select((r, i) => r.Start == t + i * 60L && r.ImportKwh >= 0 && r.ExportKwh >= 0 && r.GasM3 >= 0).All(x => x)
+                ? m : null;
             if (!hoursByStart.TryGetValue(t, out var h))
             {
                 if (quality.MissingHourExamples.Count < 8) quality.MissingHourExamples.Add(DutchTime.Local(t).ToString("yyyy-MM-dd HH:mm zzz"));
+                // Full minute coverage is measured data, not interpolation.
+                if (fullMinutes is null) continue;
+                var sums = UsageAmounts.Sum(fullMinutes.Select(UsageAmounts.From));
+                decimal? low = fullMinutes.All(r => r.LowImportKwh.HasValue || r.ImportKwh == 0)
+                    ? fullMinutes.Sum(r => r.LowImportKwh ?? 0) : null;
+                hours[t] = new(t, sums.ImportKwh, sums.ExportKwh, sums.GasM3, low, fullMinutes);
+                quality.RecoveredMinuteHours++;
+                quality.HoursWithMinuteData++;
                 continue;
             }
+            quality.MeasuredHours++;
             ConsumptionInterval[]? precise = null;
-            if (mins.TryGetValue(t, out var m) && m.Length == 60 &&
-                m.Select((r, i) => r.Start == t + i * 60L).All(x => x) &&
-                Close(m.Sum(x => x.ImportKwh), h.ImportKwh) &&
-                Close(m.Sum(x => x.ExportKwh), h.ExportKwh))
+            if (fullMinutes is not null &&
+                Close(fullMinutes.Sum(x => x.ImportKwh), h.ImportKwh) &&
+                Close(fullMinutes.Sum(x => x.ExportKwh), h.ExportKwh))
             {
-                precise = m;
+                precise = fullMinutes;
                 quality.HoursWithMinuteData++;
             }
-            hours.Add(new(t, h.ImportKwh, h.ExportKwh, h.GasM3, h.LowImportKwh, precise));
+            hours[t] = new(t, h.ImportKwh, h.ExportKwh, h.GasM3, h.LowImportKwh, precise);
         }
-        quality.MeasuredHours = hours.Count;
-        quality.ImportKwh = hours.Sum(x => x.ImportKwh);
-        quality.ExportKwh = hours.Sum(x => x.ExportKwh);
-        quality.GasM3 = hours.Sum(x => x.GasM3);
-        quality.Months = hours.GroupBy(x => DutchTime.Month(x.Start))
+
+        // Estimates are only used in this calculation; never written to SQLite.
+        UsageProfileRepair.FillSmallGaps(period, hours, daily, quality);
+
+        var sorted = hours.Values.OrderBy(h => h.Start).ToList();
+        var sum = UsageAmounts.Sum(sorted.Select(UsageAmounts.From));
+        quality.ImportKwh = sum.ImportKwh;
+        quality.ExportKwh = sum.ExportKwh;
+        quality.GasM3 = sum.GasM3;
+        quality.EstimatedUsage = UsageAmounts.Sum(sorted.Where(h => h.IsEstimated).Select(UsageAmounts.From));
+        quality.Months = sorted.GroupBy(x => DutchTime.Month(x.Start))
             .Select(g => new UsageMonth(g.Key, g.Sum(x => x.ImportKwh), g.Sum(x => x.ExportKwh), g.Sum(x => x.GasM3))).ToList();
 
-        var daily = rows.Where(r => r.Minutes == 1440).ToDictionary(r => DutchTime.Date(r.Start));
-        var monthly = rows.Where(r => r.Minutes == 43200).ToDictionary(r => DutchTime.Month(r.Start));
-        var days = hours.GroupBy(h => DutchTime.Date(h.Start)).ToDictionary(g => g.Key, g => g.ToArray());
+        var days = sorted.GroupBy(h => DutchTime.Date(h.Start)).ToDictionary(g => g.Key, g => g.ToArray());
         foreach (var date in period.Dates())
         {
             if (!daily.TryGetValue(date, out var total)) { quality.MissingDailyChecks++; continue; }
             if (!days.TryGetValue(date, out var d)) continue;
             if (d.Length != (DutchTime.Midnight(date.AddDays(1)) - DutchTime.Midnight(date)) / 3600) continue;
-            if (!Matches(d, total))
+            var measured = UsageAmounts.Sum(d.Select(UsageAmounts.From));
+            var reference = UsageAmounts.From(total);
+            if (!Matches(measured, reference))
             {
                 quality.MismatchedDays++;
+                quality.DailyDeviation += UsageAmounts.Abs(measured - reference);
                 if (quality.MismatchExamples.Count < 8) quality.MismatchExamples.Add($"dag {date:yyyy-MM-dd}");
             }
         }
-        foreach (var group in hours.GroupBy(h => DutchTime.Month(h.Start)))
+        foreach (var group in sorted.GroupBy(h => DutchTime.Month(h.Start)))
         {
             var date = DutchTime.Date(group.First().Start);
             var first = new DateOnly(date.Year, date.Month, 1);
             if (first < period.From || first.AddMonths(1) > period.ToExclusive) continue;
-            if (monthly.TryGetValue(group.Key, out var total) &&
-                group.Count() == (DutchTime.Midnight(first.AddMonths(1)) - DutchTime.Midnight(first)) / 3600 &&
-                !Matches(group, total))
+            if (!monthly.TryGetValue(group.Key, out var total) ||
+                group.Count() != (DutchTime.Midnight(first.AddMonths(1)) - DutchTime.Midnight(first)) / 3600) continue;
+            var measured = UsageAmounts.Sum(group.Select(UsageAmounts.From));
+            var reference = UsageAmounts.From(total);
+            if (!Matches(measured, reference))
             {
                 quality.MismatchedMonths++;
+                quality.MonthlyDeviation += UsageAmounts.Abs(measured - reference);
                 if (quality.MismatchExamples.Count < 8) quality.MismatchExamples.Add($"maand {group.Key}");
             }
         }
-        if (quality.MissingHours > 0) quality.Issues.Add($"{quality.MissingHours} uurmetingen ontbreken; ontbrekend verbruik is niet nul.");
+        // Check the *absolute* deviations separately for daily/monthly checks;
+        // opposite differences must not cancel, nor should days and months be double counted.
+        quality.SignificantMismatch = Significant(quality.DailyDeviation, sum) || Significant(quality.MonthlyDeviation, sum);
+        if (quality.RecoveredMinuteHours > 0) quality.Issues.Add($"{quality.RecoveredMinuteHours} ontbrekende uurmetingen hersteld uit volledige minuutmetingen.");
+        if (quality.InterpolatedHours > 0)
+        {
+            quality.Issues.Add($"{quality.InterpolatedHours} ontbrekende uurmetingen geschat, waarvan {quality.DailyDerivedHours} (gedeeltelijk) met behulp van dagtotalen.");
+            quality.Issues.Add($"Geschatte hoeveelheden: {Describe(quality.EstimatedUsage)}. De oorspronkelijke meetdata zijn ongewijzigd.");
+        }
+        if (quality.UnresolvedHours > 0) quality.Issues.Add($"{quality.UnresolvedHours} uurmetingen ontbreken nog; grotere of onvoldoende onderbouwde gaten blokkeren de berekening.");
         if (quality.MissingDailyChecks > 0) quality.Issues.Add($"Voor {quality.MissingDailyChecks} dagen is geen onafhankelijk dagtotaal beschikbaar.");
-        if (quality.MismatchedDays > 0) quality.Issues.Add($"{quality.MismatchedDays} dagtotalen wijken af van de uurdata.");
-        if (quality.MismatchedMonths > 0) quality.Issues.Add($"{quality.MismatchedMonths} maandtotalen wijken af van de uurdata.");
-        if (quality.MissingHourExamples.Count > 0) quality.Issues.Add("Voorbeelden ontbrekende uren: " + string.Join(", ", quality.MissingHourExamples));
+        if (quality.MismatchedDays > 0) quality.Issues.Add($"{quality.MismatchedDays} dagtotalen wijken af (som absolute verschillen: {Describe(quality.DailyDeviation)}).");
+        if (quality.MismatchedMonths > 0) quality.Issues.Add($"{quality.MismatchedMonths} maandtotalen wijken af (som absolute verschillen: {Describe(quality.MonthlyDeviation)}).");
+        if (quality.MismatchedDays > 0 || quality.MismatchedMonths > 0)
+            quality.Issues.Add(quality.SignificantMismatch
+                ? "De afwijkingen overschrijden de tolerantie: 1% van het periodetotaal per energiestroom (minimaal 0,1 kWh of m³). Controleer de import."
+                : "De afwijkingen blijven binnen de tolerantie (1% van het periodetotaal per energiestroom, minimaal 0,1 kWh of m³). De vergelijking blijft beschikbaar; gemeten uurwaarden worden niet aangepast.");
+        if (quality.MissingHourExamples.Count > 0) quality.Issues.Add("Voorbeelden oorspronkelijk ontbrekende uren: " + string.Join(", ", quality.MissingHourExamples));
         if (quality.MismatchExamples.Count > 0) quality.Issues.Add("Voorbeelden afwijkende totalen: " + string.Join(", ", quality.MismatchExamples));
-        return new Profile { Period = period, Hours = hours, Quality = quality };
+        return new Profile { Period = period, Hours = sorted, Quality = quality };
     }
 
-    private static bool Matches(IEnumerable<UsageHour> h, ConsumptionInterval total) =>
-        Close(h.Sum(x => x.ImportKwh), total.ImportKwh) &&
-        Close(h.Sum(x => x.ExportKwh), total.ExportKwh) &&
-        Close(h.Sum(x => x.GasM3), total.GasM3);
+    private static string Describe(UsageAmounts a) =>
+        FormattableString.Invariant($"{a.ImportKwh:0.###} kWh afname, {a.ExportKwh:0.###} kWh teruglevering, {a.GasM3:0.###} m³ gas");
+
+    private static bool Matches(UsageAmounts a, UsageAmounts b) =>
+        Close(a.ImportKwh, b.ImportKwh) && Close(a.ExportKwh, b.ExportKwh) && Close(a.GasM3, b.GasM3);
+
+    private static bool Significant(UsageAmounts difference, UsageAmounts usage) =>
+        difference.ImportKwh > Math.Max(.1m, usage.ImportKwh * .01m) ||
+        difference.ExportKwh > Math.Max(.1m, usage.ExportKwh * .01m) ||
+        difference.GasM3 > Math.Max(.1m, usage.GasM3 * .01m);
 
     // Per register: max 0.02 units or 0.2%. P1 deltas sometimes have rounding error.
-    private static bool Close(decimal a, decimal b) => Math.Abs(a - b) <= Math.Max(.02m, Math.Abs(b) * .002m);
+    internal static bool Close(decimal a, decimal b) => Math.Abs(a - b) <= Math.Max(.02m, Math.Abs(b) * .002m);
 }
 
 public sealed class PriceBook(IEnumerable<MarketPrice> values)
@@ -177,9 +229,13 @@ public sealed class Calculator
     {
         var result = new CalculationResult { Id = c.Id, Name = c.Name, IsReference = c.IsReference };
         var q = profile.Quality;
-        if (q.MissingHours > 0) result.Errors.Add("Onvolledige uurgegevens.");
-        if (q.MismatchedDays > 0 || q.MismatchedMonths > 0)
-            result.Errors.Add("Uurdata komen niet overeen met dag-/maandtotalen. Controleer de import.");
+        if (q.UnresolvedHours > 0) result.Errors.Add($"{q.UnresolvedHours} ontbrekende uurmetingen konden niet betrouwbaar worden aangevuld.");
+        if (q.SignificantMismatch)
+            result.Errors.Add("Uurdata wijken te veel af van dag-/maandtotalen. Controleer de import.");
+        else if (q.MismatchedDays > 0 || q.MismatchedMonths > 0)
+            result.Warnings.Add("Kleine afwijkingen tussen uurdata en dag-/maandtotalen; de uurwaarden zijn behouden.");
+        if (q.InterpolatedHours > 0)
+            result.Warnings.Add($"{q.InterpolatedHours} uurmetingen geschat uit dagtotalen of aangrenzende uren. Zie gegevenskwaliteit.");
         if (q.MissingDailyChecks > 0) result.Warnings.Add("Niet alle dagtotalen konden worden gecontroleerd.");
         if (grid is null) result.Errors.Add("Vul eerst de centrale netbeheerkosten voor dit belastingjaar in.");
         if (quoteTax is null && ((c.ElectricityMode == TariffMode.Fixed && c.ElectricityBasis != RateBasis.ExcludingVatAndTax) ||
