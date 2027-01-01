@@ -124,14 +124,15 @@ function renderResults() {
         const q=r.quality, valid=r.contracts.filter(c=>c.valid), best=valid[0], ref=valid.find(c=>c.isReference);
         const fixed=valid.find(c=>{const s=state.contracts.find(x=>x.id===c.id);return s&&s.electricityMode==="Fixed"&&s.gasMode==="Fixed";});
         const stats=`<div class="stats"><div class="stat"><span>Afname</span><strong>${number(q.importKwh,0)} kWh</strong></div><div class="stat"><span>Teruglevering</span><strong>${number(q.exportKwh,0)} kWh</strong></div><div class="stat"><span>Gasverbruik</span><strong>${number(q.gasM3,0)} m³</strong></div>${best?`<div class="stat"><span>Laagste kosten · ${esc(best.name)}</span><strong class="good">${money(best.cost.total)}</strong></div>`:""}</div>`;
-        const details=`<details ${q.missingHours||q.mismatchedDays||q.mismatchedMonths?"open":""}><summary>Gegevenskwaliteit</summary>
-          ${progressLine("Uurmetingen",q.measuredHours,q.expectedHours)}
+        const details=`<details ${q.missingHours||q.registerAdjustedHours||q.mismatchedDays||q.mismatchedMonths?"open":""}><summary>Gegevenskwaliteit</summary>
+          ${progressLine("Gemeten uurrecords",q.measuredHours,q.expectedHours)}
+          ${q.missingHours?progressLine("Beschikbare uren na herstel",q.availableHours,q.expectedHours):""}
           ${progressLine("Uren met minuutdata",q.hoursWithMinuteData,q.expectedHours)}
           ${progressLine("Stroom · uurprijzen",r.hourPriceCoverage,q.expectedHours)}
           ${progressLine("Stroom · kwartierprijzen",r.quarterPriceCoverage,q.expectedHours)}
           ${progressLine("Gasprijzen",r.gasPriceCoverage,q.expectedHours)}
           ${warningBox(q.issues)}
-          ${q.missingHours?'<p class="hint">Importeer ontbrekende gegevens via Gegevens. Totalen hierboven zijn uitsluitend de beschikbare meetwaarden.</p>':""}
+          ${q.unresolvedHours?'<p class="hint">Importeer ontbrekende gegevens via Gegevens. De totalen hierboven zijn onvolledig en de vergelijking blijft geblokkeerd.</p>':q.interpolatedHours||q.registerAdjustedHours?'<p class="hint">De vergelijking gebruikt gereconstrueerde uurwaarden; de tijdverdeling kan geschat zijn. De opgeslagen meetwaarden en P1-monitor zelf blijven ongewijzigd.</p>':""}
         </details>`;
         let table="";
         if(r.contracts.length) {
@@ -179,9 +180,9 @@ async function calculate() {
 }
 function csvCell(value) {const s=String(value??"");return '"'+(/^[=+\-@]/.test(s) && typeof value==="string"?"'":"")+s.replace(/"/g,'""')+'"';}
 function exportResults(){
-    const headers=["Vanaf","Tot exclusief","Contract","Referentie","Status","Gemeten uren","Verwachte uren","Geschatte kwartieruren",...costFields.map(x=>x[1]),"Aandachtspunten"];
+    const headers=["Vanaf","Tot exclusief","Contract","Referentie","Status","Gemeten uren","Verwachte uren","Hersteld uit minuten","Aangevulde uren","Meterstand (aangevulde uren)","Meterstand (gecorrigeerde uurrecords)","Dagtotalen (aangevulde uren)","Maandtotalen (aangevulde uren)","Nog ontbrekende uren","Geschatte kwartieruren",...costFields.map(x=>x[1]),"Aandachtspunten"];
     const rows=[headers];
-    for(const r of state.results)for(const c of r.contracts)rows.push([r.period.from,r.period.toExclusive,c.name,c.isReference?"Ja":"Nee",c.valid?"Berekend":"Onvolledig",r.quality.measuredHours,r.quality.expectedHours,c.estimatedQuarterHours,...costFields.map(([k,l,s])=>c.valid?Number((c.cost[k]*s).toFixed(2)):""),[...c.errors,...c.warnings].join(" | ")]);
+    for(const r of state.results)for(const c of r.contracts)rows.push([r.period.from,r.period.toExclusive,c.name,c.isReference?"Ja":"Nee",c.valid?"Berekend":"Onvolledig",r.quality.measuredHours,r.quality.expectedHours,r.quality.recoveredMinuteHours,r.quality.interpolatedHours,r.quality.registerDerivedHours,r.quality.registerAdjustedHours,r.quality.dailyDerivedHours,r.quality.monthlyDerivedHours,r.quality.unresolvedHours,c.estimatedQuarterHours,...costFields.map(([k,l,s])=>c.valid?Number((c.cost[k]*s).toFixed(2)):""),[...c.errors,...c.warnings].join(" | ")]);
     const csv="\uFEFF"+rows.map(r=>r.map(csvCell).join(";")).join("\r\n");
     const uri=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
     const a=document.createElement("a");a.href=uri;a.download="energiecontracten.csv";a.click();setTimeout(()=>URL.revokeObjectURL(uri),1000);
